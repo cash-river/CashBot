@@ -254,67 +254,49 @@ def sanitize_filename(name: str) -> str:
 
 # === 修改点 2: 使用 html2text 保留图片、表格和格式 ===
 def fetch_url_content(url: str) -> str:
-    """抓取网页并转换为 Markdown，增强了对特定网站（如华尔街见闻）的解析"""
+    """抓取网页并转换为 Markdown，保留图片和表格"""
     if not url:
         return "无链接"
     
-    # 模拟更真实的浏览器 Headers
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Cookie": "wscn_uuid=guest;" # 简单的 Cookie 有时能绕过基础检查
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
     }
-    
     try:
-        resp = requests.get(url, headers=headers, timeout=10)
+        resp = requests.get(url, headers=headers, timeout=8)
         resp.encoding = resp.apparent_encoding
         
+        # 1. 使用 BeautifulSoup 清洗 DOM
         soup = BeautifulSoup(resp.text, 'html.parser')
         
-        # 移除干扰元素
-        for tag in soup(['script', 'style', 'nav', 'footer', 'header', 'iframe', 'noscript', 'svg', 'button']):
+        # 移除无关元素 (导航、广告、脚本、样式)
+        for tag in soup(['script', 'style', 'nav', 'footer', 'header', 'iframe', 'noscript', 'svg']):
             tag.decompose()
             
-        content_node = None
-        
-        # --- 针对特定网站的规则 ---
-        if "wallstreetcn.com" in url:
-            # 华尔街见闻通常在 rich-text 或 article-body 中
-            content_node = soup.find('div', class_='rich-text') or soup.find('div', class_='article-body')
-        
-        # --- 通用规则：如果上面没找到，尝试常见的内容容器 ---
+        # 尝试定位正文区域 (简单启发式：找 article 标签或特定的 class)
+        # 如果找不到特定区域，就使用 body
+        content_node = soup.find('article')
         if not content_node:
-            # 常见的正文 class 列表
-            common_classes = [
-                'article-content', 'article_content', 'post-content', 'entry-content', 
-                'rich_media_content', 'main-text', 'content-main', 'article-body'
-            ]
-            for cls in common_classes:
-                content_node = soup.find(class_=cls)
-                if content_node:
-                    break
+            # 尝试找包含 'content' 或 'article' 的 div
+            content_node = soup.find('div', class_=re.compile(r'(content|article|main)', re.I))
         
-        # --- 兜底规则：找 article 标签 ---
-        if not content_node:
-            content_node = soup.find('article')
-
-        # --- 最终兜底：使用 body ---
+        # 如果还是找不到，就用 body，如果 body 也没有，就用整个 soup
         target_html = str(content_node) if content_node else str(soup.body) if soup.body else str(soup)
 
-        # 转换为 Markdown
+        # 2. 使用 html2text 转换为 Markdown
         converter = html2text.HTML2Text()
-        converter.ignore_links = False
-        converter.ignore_images = False
-        converter.ignore_tables = False
-        converter.body_width = 0
-        converter.protect_links = True
+        converter.ignore_links = False  # 保留链接
+        converter.ignore_images = False # 保留图片 (Markdown格式: ![alt](url))
+        converter.ignore_tables = False # 保留表格
+        converter.body_width = 0        # 不自动换行
+        converter.protect_links = True  # 保护链接不被破坏
         
         markdown_content = converter.handle(target_html)
+        
+        # 简单的后处理：去除过多的空行
         markdown_content = re.sub(r'\n\s*\n', '\n\n', markdown_content)
         
         if len(markdown_content) < 50:
-            return f"内容过短，可能抓取失败或为纯图/视频。原始长度: {len(resp.text)}"
+            return "未提取到有效正文内容 (可能是纯图片或视频网站)"
             
         return markdown_content.strip()
 
