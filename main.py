@@ -13,36 +13,74 @@ from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Union
 import pytz
 
+# === 新增依赖 ===
+import numpy as np
+try:
+    import torch
+    from sentence_transformers import SentenceTransformer, util
+    from bs4 import BeautifulSoup
+    # === 修改点 1: 引入 html2text 用于保留格式、图片和表格 ===
+    import html2text
+except ImportError:
+    print("请先安装依赖: pip install sentence-transformers numpy torch beautifulsoup4 html2text")
+    exit()
+
 # === 0. 核心配置 ===
 BASE_DIR = Path(__file__).resolve().parent
-SIMILARITY_THRESHOLD = 0.6
+MODEL_PATH = BASE_DIR / "models" / "text2vec-base-chinese" 
+ONLINE_MODEL_NAME = "shibing624/text2vec-base-chinese"
+
+SIMILARITY_THRESHOLD = 0.65 
+CLASSIFICATION_THRESHOLD = 0.40 
+
 DEFAULT_BROAD_CATEGORIES = {
-    "社会民生": [
-        "曝光", "回应", "调查", "通报", "网友", "发生", "导致", "原因", "男子", "女子", 
-        "甚至", "建议", "提醒", "去世", "身亡", "发现", "医院", "学校", "警方", "判刑",
-        "大爷", "大妈", "孩子", "学生", "老师", "医生", "司机", "乘客", "居民"
-    ],
-    "科技财经": [
-        "股市", "A股", "跌", "涨", "银行", "黄金", "苹果", "华为", "小米", "AI", 
-        "芯片", "发布", "手机", "微信", "支付宝", "马斯克", "特斯拉", "比亚迪", 
-        "营收", "利润", "破产", "收购", "裁员", "大模型", "显卡", "游戏"
-    ],
-    "国际局势": [
-        "美国", "俄", "乌", "以色列", "总统", "冲突", "袭击", "外交部", "宣布", 
-        "战争", "制裁", "选举", "投票", "抗议", "示威", "大使馆", "联合国", "北约"
-    ],
-    "娱乐体育": [
-        "明星", "电影", "电视剧", "演唱会", "夺冠", "输", "赢", "比赛", "奥运", 
-        "官宣", "恋情", "离婚", "塌房", "歌手", "演员", "票房", "冠军", "金牌", 
-        "国足", "篮球", "NBA", "网红", "直播"
-    ]
+    "科技": ["人工智能, AI, 芯片, 半导体, 华为, 苹果, 手机数码, 互联网大厂, 黑科技, 机器人, 5G, 创新发布, 软件系统, 程序员, 算法"],
+    "财经": ["股票, A股, 股市跌涨, 基金, 银行理财, 黄金, 汇率, 企业营收, 破产收购, 裁员降薪, 经济数据, 投资消费, 金融市场, 上市IPO"],
+    "政治": ["政策法规, 官方会议, 领导人考察, 改革措施, 纪委通报, 贪腐调查, 基层治理, 人事任免, 政府工作, 制度建设"],
+    "教育": ["学校, 老师学生, 高考中考, 考研, 招生录取, 校园生活, 课程教材, 学术研究, 论文, 教育部, 培训机构, 寒暑假"],
+    "娱乐": ["明星八卦, 绯闻恋情, 离婚出轨, 塌房丑闻, 演唱会, 综艺节目, 娱乐圈, 狗仔爆料, 粉丝应援, 歌手偶像"],
+    "影视": ["电影票房, 电视剧, 网剧, 影评, 上映定档, 导演演员, 剧集剧情, 动画动漫, 影视奖项, 预告片"],
+    "体育": ["奥运会, 足球, 篮球, NBA, 夺冠金牌, 比赛输赢, 运动员, 国家队, 体育赛事, 乒乓球, 排球, 俱乐部"],
+    "国际": ["国际局势, 外交关系, 总统选举, 联合国, 跨国冲突, 恐怖袭击, 示威游行, 制裁抗议, 美国欧洲, 全球热点"],
+    "军事": ["国防军事, 武器装备, 航母战机, 导弹演习, 部队军人, 战争冲突, 军事战略, 边境巡逻, 军工科技"],
+    "汽车": ["新能源汽车, 电动车, 车型发布, 汽车销量, 试驾评测, 降价促销, 车企动态, 自动驾驶, 交通事故, 购车指南"],
+    "房产": ["房价走势, 楼市调控, 房地产开发, 烂尾楼, 房贷利率, 业主维权, 小区物业, 租房市场, 土地拍卖, 购房政策"],
+    "游戏": ["电子竞技, 游戏攻略, 手游端游, 夺冠比赛, 职业选手, 版本更新, Steam, 游戏版号, 游戏主播, 虚拟世界"],
+    "健康": ["医疗健康, 养生保健, 疾病治疗, 医院医生, 病毒疫情, 饮食营养, 心理健康, 药品安全, 医学科普, 身体检查"],
+    "历史": ["考古发现, 文物保护, 历史人物, 古代朝代, 博物馆, 遗址发掘, 历史事件, 文化遗产, 传统文化, 史料记载"]
 }
 
-# === 新增配置：指定需要生成独立MD汇总文档的分类 ===
-# 你可以在这里添加或删除分类名称
-TARGET_MD_TOPICS = ["社会民生", "科技财经", "国际局势"] 
+TARGET_MD_TOPICS = ["科技", "财经", "国际"] 
 
-# === 1. 基础工具函数 (保持不变) ===
+# === 1. 模型加载与自动下载逻辑 ===
+
+def load_model():
+    global embedder
+    if MODEL_PATH.exists():
+        print(f"✅ 正在加载本地模型: {MODEL_PATH} ...")
+        try:
+            embedder = SentenceTransformer(str(MODEL_PATH))
+            print("模型加载完成！")
+        except Exception as e:
+            print(f"❌ 本地模型加载失败: {e}")
+            download_model()
+    else:
+        print(f"⚠️ 本地模型不存在: {MODEL_PATH}")
+        download_model()
+
+def download_model():
+    global embedder
+    print(f"⬇️ 开始自动下载模型: {ONLINE_MODEL_NAME}")
+    try:
+        embedder = SentenceTransformer(ONLINE_MODEL_NAME)
+        ensure_directory_exists(str(MODEL_PATH))
+        embedder.save(str(MODEL_PATH))
+        print(f"✅ 模型已下载并保存至: {MODEL_PATH}")
+    except Exception as e:
+        print(f"❌ 模型下载失败: {e}")
+        exit()
+
+# === 2. 基础工具函数 ===
 
 def get_beijing_time():
     return datetime.now(pytz.timezone("Asia/Shanghai"))
@@ -72,17 +110,64 @@ def get_output_path(subfolder: str, filename: str) -> str:
 def load_config():
     config_path = BASE_DIR / "config.yaml"
     if not config_path.exists():
-        raise FileNotFoundError(f"请先在代码目录下创建 config.yaml 文件: {config_path}")
+        return {"crawler": {"use_proxy": False, "request_interval": 1000}, "platforms": []}
     with open(config_path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
 
-# === 2. 数据获取类 (保持不变) ===
+# === 3. 向量缓存管理 ===
+
+def get_vector_cache_path() -> Path:
+    date_folder = format_date_folder()
+    cache_dir = BASE_DIR / "output" / date_folder
+    ensure_directory_exists(str(cache_dir))
+    return cache_dir / "vectors_cache.json"
+
+def load_vector_cache() -> Dict[str, List[float]]:
+    cache_path = get_vector_cache_path()
+    if cache_path.exists():
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+def save_vector_cache(cache_data: Dict[str, List[float]]):
+    cache_path = get_vector_cache_path()
+    try:
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(cache_data, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"⚠️ 保存缓存失败: {e}")
+
+def get_embeddings_with_cache(titles: List[str]) -> Dict[str, np.ndarray]:
+    cache = load_vector_cache()
+    title_to_embedding = {}
+    missing_titles = []
+
+    for title in titles:
+        if title in cache:
+            title_to_embedding[title] = np.array(cache[title], dtype=np.float32)
+        else:
+            missing_titles.append(title)
+
+    if missing_titles:
+        print(f"⚡ 需要计算 {len(missing_titles)} 条新标题的向量...")
+        new_embeddings = embedder.encode(missing_titles, convert_to_numpy=True)
+        for title, emb in zip(missing_titles, new_embeddings):
+            title_to_embedding[title] = emb
+            cache[title] = emb.tolist()
+        save_vector_cache(cache)
+    
+    return title_to_embedding
+
+# === 4. 数据获取类 ===
 
 class DataFetcher:
     def __init__(self, proxy_url: Optional[str] = None):
         self.proxy_url = proxy_url
 
-    def fetch_data(self, id_info, max_retries=2, min_retry_wait=3, max_retry_wait=5):
+    def fetch_data(self, id_info, max_retries=2):
         if isinstance(id_info, tuple):
             id_value, alias = id_info
         else:
@@ -91,11 +176,7 @@ class DataFetcher:
 
         url = f"https://newsnow.busiyi.world/api/s?id={id_value}&latest"
         proxies = {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else None
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-            "Accept": "application/json, text/plain, */*",
-            "Connection": "keep-alive",
-        }
+        headers = {"User-Agent": "Mozilla/5.0"}
 
         retries = 0
         while retries <= max_retries:
@@ -104,16 +185,12 @@ class DataFetcher:
                 response.raise_for_status()
                 data_json = json.loads(response.text)
                 if data_json.get("status") not in ["success", "cache"]:
-                    raise ValueError(f"响应状态异常")
+                    raise ValueError("Status error")
                 print(f"获取 {alias} 成功")
                 return response.text, id_value, alias
-            except Exception as e:
+            except Exception:
                 retries += 1
-                if retries <= max_retries:
-                    time.sleep(random.uniform(min_retry_wait, max_retry_wait))
-                else:
-                    print(f"请求 {alias} 失败: {e}")
-                    return None, id_value, alias
+                time.sleep(2)
         return None, id_value, alias
 
     def crawl_websites(self, ids_list, request_interval=1000):
@@ -148,10 +225,9 @@ class DataFetcher:
                 time.sleep(request_interval / 1000)
         return results, id_to_name, failed_ids
 
-# === 3. 核心业务逻辑 (修改部分) ===
+# === 5. 核心业务逻辑 ===
 
 def save_raw_data(results: Dict, id_to_name: Dict) -> str:
-    """保存原始数据"""
     file_path = get_output_path("txt", f"{format_time_filename()}.txt")
     with open(file_path, "w", encoding="utf-8") as f:
         for id_value, title_data in results.items():
@@ -171,154 +247,157 @@ def save_raw_data(results: Dict, id_to_name: Dict) -> str:
     print(f"✅ 原始数据已保存至: {file_path}")
     return file_path
 
-def calculate_similarity(text1: str, text2: str) -> float:
-    """计算两个字符串的相似度 (0-1)"""
-    return difflib.SequenceMatcher(None, text1, text2).ratio()
-
 def sanitize_filename(name: str) -> str:
-    """【新增】清洗文件名，去除非法字符"""
-    # 去除 Windows/Linux 文件名非法字符
     cleaned = re.sub(r'[\\/*?:"<>|]', "", name)
-    # 去除换行符和多余空格
     cleaned = cleaned.replace('\n', '').replace('\r', '').strip()
     return cleaned
 
-def analyze_topic_hotness(topic: str, items: List[Dict], keywords: List[str], output_dir: Path):
-    """
-    功能：对主题下的内容进行热点分析
-    修改点：增加生成独立MD文件的逻辑
-    """
-    # 1. 基于关键词的初步聚类
-    keyword_analysis = {}
-    assigned_item_ids = set()
-
-    for item in items:
-        title = item["title"].lower()
-        source = item["source"]
-        item_id = item["raw_line"]
-        
-        matched_keyword = False
-        for kw in keywords:
-            kw_lower = kw.lower()
-            if kw_lower in title:
-                if kw not in keyword_analysis:
-                    keyword_analysis[kw] = {"sources": set(), "items": []}
-                
-                keyword_analysis[kw]["sources"].add(source)
-                if item not in keyword_analysis[kw]["items"]:
-                    keyword_analysis[kw]["items"].append(item)
-                    assigned_item_ids.add(item_id)
-                matched_keyword = True
+# === 修改点 2: 使用 html2text 保留图片、表格和格式 ===
+def fetch_url_content(url: str) -> str:
+    """抓取网页并转换为 Markdown，增强了对特定网站（如华尔街见闻）的解析"""
+    if not url:
+        return "无链接"
     
+    # 模拟更真实的浏览器 Headers
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Cookie": "wscn_uuid=guest;" # 简单的 Cookie 有时能绕过基础检查
+    }
+    
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.encoding = resp.apparent_encoding
+        
+        soup = BeautifulSoup(resp.text, 'html.parser')
+        
+        # 移除干扰元素
+        for tag in soup(['script', 'style', 'nav', 'footer', 'header', 'iframe', 'noscript', 'svg', 'button']):
+            tag.decompose()
+            
+        content_node = None
+        
+        # --- 针对特定网站的规则 ---
+        if "wallstreetcn.com" in url:
+            # 华尔街见闻通常在 rich-text 或 article-body 中
+            content_node = soup.find('div', class_='rich-text') or soup.find('div', class_='article-body')
+        
+        # --- 通用规则：如果上面没找到，尝试常见的内容容器 ---
+        if not content_node:
+            # 常见的正文 class 列表
+            common_classes = [
+                'article-content', 'article_content', 'post-content', 'entry-content', 
+                'rich_media_content', 'main-text', 'content-main', 'article-body'
+            ]
+            for cls in common_classes:
+                content_node = soup.find(class_=cls)
+                if content_node:
+                    break
+        
+        # --- 兜底规则：找 article 标签 ---
+        if not content_node:
+            content_node = soup.find('article')
+
+        # --- 最终兜底：使用 body ---
+        target_html = str(content_node) if content_node else str(soup.body) if soup.body else str(soup)
+
+        # 转换为 Markdown
+        converter = html2text.HTML2Text()
+        converter.ignore_links = False
+        converter.ignore_images = False
+        converter.ignore_tables = False
+        converter.body_width = 0
+        converter.protect_links = True
+        
+        markdown_content = converter.handle(target_html)
+        markdown_content = re.sub(r'\n\s*\n', '\n\n', markdown_content)
+        
+        if len(markdown_content) < 50:
+            return f"内容过短，可能抓取失败或为纯图/视频。原始长度: {len(resp.text)}"
+            
+        return markdown_content.strip()
+
+    except Exception as e:
+        return f"内容抓取失败: {str(e)}"
+
+def analyze_topic_hotness(topic: str, items: List[Dict], embedding_map: Dict[str, np.ndarray], output_dir: Path):
+    if not items: return
+
+    titles = [item["title"] for item in items]
+    embeddings = np.stack([embedding_map[t] for t in titles])
+    embeddings_tensor = torch.tensor(embeddings)
+
+    clusters = util.community_detection(embeddings_tensor, min_community_size=1, threshold=SIMILARITY_THRESHOLD)
+
     hot_clusters = []
-    for kw, data in keyword_analysis.items():
+    for cluster_indices in clusters:
+        cluster_items = [items[i] for i in cluster_indices]
+        sources = set(item["source"] for item in cluster_items)
+        representative_title = min([item["title"] for item in cluster_items], key=len)
+
         hot_clusters.append({
-            "keyword": kw,
-            "source_count": len(data["sources"]),
-            "sources": data["sources"],
-            "items": data["items"]
+            "keyword": representative_title,
+            "source_count": len(sources),
+            "sources": sources,
+            "items": cluster_items
         })
 
-    # 2. 语义二次匹配
-    for item in items:
-        if item["raw_line"] in assigned_item_ids:
-            continue
-
-        best_cluster = None
-        max_score = 0
-        
-        for cluster in hot_clusters:
-            if not cluster["items"]: continue
-            representative_title = cluster["items"][0]["title"]
-            score = calculate_similarity(item["title"], representative_title)
-            
-            if score > SIMILARITY_THRESHOLD and score > max_score:
-                max_score = score
-                best_cluster = cluster
-
-        if best_cluster:
-            best_cluster["items"].append(item)
-            best_cluster["sources"].add(item["source"])
-            best_cluster["source_count"] = len(best_cluster["sources"])
-            assigned_item_ids.add(item["raw_line"])
-
-    # 3. 排序
     hot_clusters.sort(key=lambda x: (x["source_count"], len(x["items"])), reverse=True)
 
-    # 4. 保存分析结果 (TXT汇总)
-    if hot_clusters:
-        analysis_file = output_dir / f"{topic}_热点分析.txt"
-        with open(analysis_file, "w", encoding="utf-8") as f:
-            f.write(f"=== {topic} 跨站热点分析 ===\n")
-            f.write(f"生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+    analysis_file = output_dir / f"{topic}_热点分析.txt"
+    with open(analysis_file, "w", encoding="utf-8") as f:
+        f.write(f"=== {topic} 跨站热点分析 ===\n")
+        f.write(f"生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
 
-            for cluster in hot_clusters:
-                if cluster["source_count"] < 2 and len(cluster["items"]) < 2:
-                    continue
+        for cluster in hot_clusters:
+            if cluster["source_count"] < 2 and len(cluster["items"]) < 2:
+                continue
+            f.write(f"🔥 热点: 【{cluster['keyword']}】 (覆盖 {cluster['source_count']} 站)\n")
+            for item in cluster["items"]:
+                f.write(f"   - [{item['source']}] {item['title']}\n")
+            f.write("\n")
 
-                f.write(f"🔥 热点聚合: 【{cluster['keyword']}】 (覆盖 {cluster['source_count']} 个站点, 共 {len(cluster['items'])} 条)\n")
-                f.write(f"   涉及站点: {', '.join(cluster['sources'])}\n")
-                
-                sorted_items = sorted(cluster["items"], key=lambda x: x["raw_line"].split('.')[0])
-                
-                for item in sorted_items:
-                    url_str = f"  [LINK: {item['url']}]" if item['url'] else ""
-                    f.write(f"   - [{item['source']}] {item['title']}{url_str}\n")
-                f.write("\n" + "-"*50 + "\n\n")
-        
-        print(f"  - 🔥 已生成热点分析: {analysis_file}")
+    # 生成 MD 文档
+    if topic in TARGET_MD_TOPICS:
+        for cluster in hot_clusters:
+            if cluster["source_count"] < 2 and len(cluster["items"]) < 2:
+                continue
+            
+            hot_val = cluster["source_count"]
+            kw = sanitize_filename(cluster["keyword"])[:15]
+            first_title = sanitize_filename(cluster["items"][0]["title"])[:20]
+            
+            filename = f"{hot_val}热度_{kw}_{first_title}.md"
+            md_path = output_dir / filename
+            
+            print(f"    > 正在生成MD并抓取内容(含图表): {filename} ...")
+            
+            with open(md_path, "w", encoding="utf-8") as md:
+                md.write(f"# {cluster['items'][0]['title']}\n\n")
+                md.write(f"**热度指数**: 🔥 {hot_val} 个站点关注\n")
+                md.write(f"**涉及站点**: {', '.join(cluster['sources'])}\n")
+                md.write("## 详细报道\n\n")
+                for idx, item in enumerate(cluster["items"], 1):
+                    md.write(f"### {idx}. [{item['source']}] {item['title']}\n")
+                    if item['url']:
+                        md.write(f"> 🔗 [原文链接]({item['url']})\n\n")
+                        
+                        # === 抓取并追加带格式的内容 ===
+                        md.write("**摘要/正文内容**:\n\n")
+                        content = fetch_url_content(item['url'])
+                        md.write(content)
+                        md.write("\n\n---\n\n")
+                        time.sleep(0.5)
 
-        # === 【新增功能】生成独立的MD汇总文档 ===
-        # 检查当前 topic 是否在用户指定的 TARGET_MD_TOPICS 中
-        if topic in TARGET_MD_TOPICS:
-            print(f"  - 正在为 {topic} 生成独立热点MD文档...")
-            for cluster in hot_clusters:
-                # 过滤：只处理有一定热度的新闻（至少2个站点或2条内容）
-                if cluster["source_count"] < 2 and len(cluster["items"]) < 2:
-                    continue
-                
-                # 准备文件名参数
-                hot_val = cluster["source_count"] # 热度值（站点数）
-                kw = sanitize_filename(cluster["keyword"]) # 关键词
-                # 取第一条新闻标题作为主标题，并截取前20个字防止文件名过长
-                first_title = sanitize_filename(cluster["items"][0]["title"])[:20]
-                
-                # 格式：热度值+关键词+第一个内容标题.md
-                filename = f"{hot_val}热度_{kw}_{first_title}.md"
-                md_path = output_dir / filename
-                
-                # 写入MD内容
-                with open(md_path, "w", encoding="utf-8") as md:
-                    md.write(f"# {cluster['items'][0]['title']}\n\n")
-                    md.write(f"**关键词**: {cluster['keyword']}\n")
-                    md.write(f"**热度指数**: 🔥 {hot_val} 个站点关注\n")
-                    md.write(f"**涉及站点**: {', '.join(cluster['sources'])}\n")
-                    md.write(f"**更新时间**: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\n")
-                    md.write("## 详细报道汇总\n\n")
-                    
-                    sorted_items = sorted(cluster["items"], key=lambda x: x["raw_line"].split('.')[0])
-                    
-                    for idx, item in enumerate(sorted_items, 1):
-                        md.write(f"### {idx}. [{item['source']}] {item['title']}\n")
-                        if item['url']:
-                            md.write(f"> 🔗 [点击查看原文]({item['url']})\n\n")
-                        else:
-                            md.write("> (暂无链接)\n\n")
-                    
-                    md.write("---\n*由自动脚本生成*\n")
-
-def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
-    """
-    读取本地txt文件，分类（用户配置+通用大类兜底），并进行热点分析
-    """
+def classify_and_save_topics(raw_file_path: str):
     if not os.path.exists(raw_file_path):
         print("错误：找不到原始数据文件")
         return
 
-    print(f"正在读取文件进行分类与分析: {raw_file_path}")
+    print(f"正在读取文件并进行向量化分类: {raw_file_path}")
     
-    # 1. 读取原始数据 (带URL提取)
-    all_titles = []
+    all_items = []
     current_source = "未知来源"
     with open(raw_file_path, "r", encoding="utf-8") as f:
         for line in f:
@@ -332,115 +411,103 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
                 url = url_match.group(1) if url_match else ""
                 content = re.sub(r'^\d+\.\s*', '', line)
                 content = re.sub(r'\s*\[URL:.*\]$', '', content)
-                content = re.sub(r'\s*\[MOBILE:.*\]$', '', content)
                 
-                all_titles.append({
+                all_items.append({
                     "source": current_source, 
                     "title": content, 
                     "url": url,
                     "raw_line": line
                 })
 
-    # 2. 合并分类配置
-    processing_topics = topics_config.copy()
-    for category, keywords in DEFAULT_BROAD_CATEGORIES.items():
-        if category not in processing_topics:
-            processing_topics[category] = keywords
+    if not all_items:
+        return
+
+    titles = [item["title"] for item in all_items]
+    embedding_map = get_embeddings_with_cache(titles)
+
+    print("正在计算分类语义中心...")
+    category_embeddings = {}
+    for cat, keywords in DEFAULT_BROAD_CATEGORIES.items():
+        anchor_text = ",".join(keywords)
+        category_embeddings[cat] = embedder.encode(anchor_text, convert_to_tensor=True)
+    
+    cat_names = list(category_embeddings.keys())
+    cat_matrix = torch.stack([category_embeddings[name] for name in cat_names])
+
+    title_embeddings_list = [embedding_map[t] for t in titles]
+    title_embeddings_tensor = torch.tensor(np.stack(title_embeddings_list))
+
+    classified_results = {k: [] for k in DEFAULT_BROAD_CATEGORIES.keys()}
+    unclassified_items = []
+
+    cos_scores = util.cos_sim(title_embeddings_tensor, cat_matrix)
+
+    for i, item in enumerate(all_items):
+        scores = cos_scores[i]
+        best_score_idx = torch.argmax(scores).item()
+        best_score = scores[best_score_idx].item()
+        best_category = cat_names[best_score_idx]
+
+        if best_score >= CLASSIFICATION_THRESHOLD:
+            classified_results[best_category].append(item)
         else:
-            processing_topics[category] = list(set(processing_topics[category] + keywords))
-
-    classified_results = {topic: [] for topic in processing_topics.keys()}
-    unclassified_items = [] 
-
-    # === 第一轮：精确关键词匹配 ===
-    for item in all_titles:
-        title_text = item["title"].lower()
-        matched = False
-        for topic, keywords in processing_topics.items():
-            for keyword in keywords:
-                if keyword.lower() in title_text:
-                    classified_results[topic].append(item)
-                    matched = True
-                    break
-            if matched: break
-        
-        if not matched:
             unclassified_items.append(item)
 
-    # === 第二轮：语义相似度兜底 ===
-    still_unclassified = []
-    if unclassified_items:
-        print(f"  - 正在对 {len(unclassified_items)} 条未分类新闻进行语义兜底...")
-        for item in unclassified_items:
-            title_text = item["title"].lower()
-            best_topic = None
-            max_score = 0
-            
-            for topic, keywords in processing_topics.items():
-                for keyword in keywords:
-                    score = calculate_similarity(title_text, keyword.lower())
-                    if keyword.lower() in title_text: 
-                        score = 1.0
-                    if score > max_score:
-                        max_score = score
-                        best_topic = topic
-
-            if max_score >= 0.45 and best_topic:
-                classified_results[best_topic].append(item)
-            else:
-                still_unclassified.append(item)
-
-    # 3. 保存分类文件 & 4. 热点分析
     date_folder = format_date_folder()
-    topic_dir = BASE_DIR / "output" / date_folder / "分类"
-    ensure_directory_exists(str(topic_dir))
+    base_topic_dir = BASE_DIR / "output" / date_folder / "分类"
+    ensure_directory_exists(str(base_topic_dir))
     
     for topic, items in classified_results.items():
         if not items: continue
+        
+        # 创建大类文件夹
+        specific_topic_dir = base_topic_dir / topic
+        ensure_directory_exists(str(specific_topic_dir))
             
-        # 保存基础分类文件
-        topic_file = topic_dir / f"{topic}.txt"
+        topic_file = specific_topic_dir / f"{topic}_汇总.txt"
         with open(topic_file, "w", encoding="utf-8") as f:
             f.write(f"=== {topic} ({len(items)}条) ===\n\n")
             for item in items:
                 f.write(f"[{item['source']}] {item['raw_line']}\n")
         print(f"  - 已生成分类文件: {topic_file}")
 
-        # === 关键点：执行热点分析 (含MD生成) ===
-        analyze_topic_hotness(topic, items, processing_topics[topic], topic_dir)
+        analyze_topic_hotness(topic, items, embedding_map, specific_topic_dir)
 
-    # 保存依然无法分类的新闻
-    if still_unclassified:
-        unclassified_file = topic_dir / "未分类.txt"
+    if unclassified_items:
+        unclassified_file = base_topic_dir / "未分类.txt"
         with open(unclassified_file, "w", encoding="utf-8") as f:
-            f.write(f"=== 未分类新闻 ({len(still_unclassified)}条) ===\n")
-            f.write("说明：以下新闻未命中任何配置的关键词，且语义相似度过低。\n\n")
-            for item in still_unclassified:
+            for item in unclassified_items:
                 f.write(f"[{item['source']}] {item['raw_line']}\n")
-        print(f"  - ⚠️ 已保存未分类新闻: {unclassified_file}")
 
 def main():
-    print(f"当前代码根目录: {BASE_DIR}")
+    load_model()
     try:
         config = load_config()
-    except Exception as e:
-        print(f"配置加载失败: {e}")
+    except Exception:
         return
 
-    proxy = config["crawler"]["default_proxy"] if config["crawler"]["use_proxy"] else None
+    proxy = config["crawler"].get("default_proxy") if config["crawler"].get("use_proxy") else None
     fetcher = DataFetcher(proxy_url=proxy)
-    ids = [(p["id"], p["name"]) for p in config["platforms"]]
     
-    print("=== 开始抓取热点新闻 ===")
-    results, id_to_name, _ = fetcher.crawl_websites(ids, request_interval=config["crawler"]["request_interval"])
+    ids = [(p["id"], p["name"]) for p in config.get("platforms", [])]
     
-    raw_file_path = save_raw_data(results, id_to_name)
-    
-    if "topics" in config and config["topics"]:
-        print("\n=== 开始进行主题分类与热点分析 ===")
-        classify_and_save_topics(raw_file_path, config["topics"])
+    if ids:
+        print("=== 开始抓取热点新闻 ===")
+        results, id_to_name, _ = fetcher.crawl_websites(ids, request_interval=config["crawler"].get("request_interval", 1000))
+        raw_file_path = save_raw_data(results, id_to_name)
     else:
-        print("未配置 topics，跳过分类步骤")
+        txt_dir = BASE_DIR / "output" / format_date_folder() / "txt"
+        if txt_dir.exists():
+            files = sorted(txt_dir.glob("*.txt"), key=os.path.getmtime, reverse=True)
+            if files:
+                raw_file_path = str(files[0])
+            else:
+                return
+        else:
+            return
+    
+    print("\n=== 开始进行语义分类与热点分析 ===")
+    classify_and_save_topics(raw_file_path)
 
 if __name__ == "__main__":
     main()
