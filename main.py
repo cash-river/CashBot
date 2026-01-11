@@ -16,6 +16,27 @@ import pytz
 # === 0. 核心配置 ===
 BASE_DIR = Path(__file__).resolve().parent
 SIMILARITY_THRESHOLD = 0.6  # 语义兜底匹配的相似度阈值 (0-1)
+DEFAULT_BROAD_CATEGORIES = {
+    "社会民生": [
+        "曝光", "回应", "调查", "通报", "网友", "发生", "导致", "原因", "男子", "女子", 
+        "甚至", "建议", "提醒", "去世", "身亡", "发现", "医院", "学校", "警方", "判刑",
+        "大爷", "大妈", "孩子", "学生", "老师", "医生", "司机", "乘客", "居民"
+    ],
+    "科技财经": [
+        "股市", "A股", "跌", "涨", "银行", "黄金", "苹果", "华为", "小米", "AI", 
+        "芯片", "发布", "手机", "微信", "支付宝", "马斯克", "特斯拉", "比亚迪", 
+        "营收", "利润", "破产", "收购", "裁员", "大模型", "显卡", "游戏"
+    ],
+    "国际局势": [
+        "美国", "俄", "乌", "以色列", "总统", "冲突", "袭击", "外交部", "宣布", 
+        "战争", "制裁", "选举", "投票", "抗议", "示威", "大使馆", "联合国", "北约"
+    ],
+    "娱乐体育": [
+        "明星", "电影", "电视剧", "演唱会", "夺冠", "输", "赢", "比赛", "奥运", 
+        "官宣", "恋情", "离婚", "塌房", "歌手", "演员", "票房", "冠军", "金牌", 
+        "国足", "篮球", "NBA", "网红", "直播"
+    ]
+}
 
 # === 1. 基础工具函数 (保持不变) ===
 
@@ -150,19 +171,27 @@ def calculate_similarity(text1: str, text2: str) -> float:
     """计算两个字符串的相似度 (0-1)"""
     return difflib.SequenceMatcher(None, text1, text2).ratio()
 
+# ... (前面的代码保持不变: 导入库, 配置, DataFetcher类, save_raw_data, calculate_similarity) ...
+
 def analyze_topic_hotness(topic: str, items: List[Dict], keywords: List[str], output_dir: Path):
     """
     功能：对主题下的内容进行热点分析
-    逻辑：统计同一个关键词在不同站点出现的次数
+    修改点：
+    1. 增加 URL 输出
+    2. 增加语义二次匹配，将未命中关键词但语义相似的新闻归入热点
     """
+    # 1. 基于关键词的初步聚类
     # 结构: { "关键词": { "sources": {"微博", "知乎"}, "items": [item1, item2] } }
     keyword_analysis = {}
+    assigned_item_ids = set() # 用于记录已经归入热点的新闻（防止重复处理）
 
     for item in items:
         title = item["title"].lower()
         source = item["source"]
+        # 使用 raw_line 作为唯一标识符来去重
+        item_id = item["raw_line"]
         
-        # 遍历该主题的所有关键词，看这条新闻命中了哪些
+        matched_keyword = False
         for kw in keywords:
             kw_lower = kw.lower()
             if kw_lower in title:
@@ -170,27 +199,56 @@ def analyze_topic_hotness(topic: str, items: List[Dict], keywords: List[str], ou
                     keyword_analysis[kw] = {"sources": set(), "items": []}
                 
                 keyword_analysis[kw]["sources"].add(source)
-                # 避免同一条新闻重复添加（如果标题里有多个相同的词）
+                # 避免重复添加
                 if item not in keyword_analysis[kw]["items"]:
                     keyword_analysis[kw]["items"].append(item)
+                    assigned_item_ids.add(item_id)
+                matched_keyword = True
+        
+        # 注意：这里不break，因为一条新闻可能命中多个关键词，但在后续展示时我们通常只展示一次或按聚类展示
 
-    # 筛选出至少在 2 个不同站点出现的关键词，或者虽然只有1个站点但有多条新闻
+    # 转换为列表以便后续处理
     hot_clusters = []
     for kw, data in keyword_analysis.items():
-        source_count = len(data["sources"])
-        # 只有当关键词在不同站点出现，或者总条数较多时才算热点
-        if source_count >= 1: 
-            hot_clusters.append({
-                "keyword": kw,
-                "source_count": source_count,
-                "sources": list(data["sources"]),
-                "items": data["items"]
-            })
+        hot_clusters.append({
+            "keyword": kw,
+            "source_count": len(data["sources"]),
+            "sources": data["sources"],
+            "items": data["items"]
+        })
 
-    # 排序：优先按站点数量降序，其次按新闻总数降序
+    # 2. 【新增需求2】语义二次匹配 (针对未命中关键词的同类新闻)
+    # 遍历该主题下所有新闻，如果它还没被归入任何关键词聚类，尝试和现有的热点聚类进行语义匹配
+    for item in items:
+        if item["raw_line"] in assigned_item_ids:
+            continue # 已经有归属了，跳过
+
+        best_cluster = None
+        max_score = 0
+        
+        # 拿这条新闻的标题，和现有热点聚类中的第一条新闻标题比对
+        for cluster in hot_clusters:
+            if not cluster["items"]: continue
+            # 取聚类中的第一条作为“代表”
+            representative_title = cluster["items"][0]["title"]
+            score = calculate_similarity(item["title"], representative_title)
+            
+            if score > SIMILARITY_THRESHOLD and score > max_score:
+                max_score = score
+                best_cluster = cluster
+
+        # 如果相似度达标，强行归入该热点
+        if best_cluster:
+            best_cluster["items"].append(item)
+            best_cluster["sources"].add(item["source"])
+            # 更新该聚类的站点数量
+            best_cluster["source_count"] = len(best_cluster["sources"])
+            assigned_item_ids.add(item["raw_line"])
+
+    # 3. 排序：优先按站点数量降序，其次按新闻总数降序
     hot_clusters.sort(key=lambda x: (x["source_count"], len(x["items"])), reverse=True)
 
-    # 保存分析结果
+    # 4. 保存分析结果
     if hot_clusters:
         analysis_file = output_dir / f"{topic}_热点分析.txt"
         with open(analysis_file, "w", encoding="utf-8") as f:
@@ -198,31 +256,35 @@ def analyze_topic_hotness(topic: str, items: List[Dict], keywords: List[str], ou
             f.write(f"生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
 
             for cluster in hot_clusters:
-                # 只展示至少有2个站点，或者单站点但有多条新闻的
+                # 过滤规则：只展示至少有2个站点，或者单站点但有多条新闻的
                 if cluster["source_count"] < 2 and len(cluster["items"]) < 2:
                     continue
 
-                f.write(f"🔥 关键词: 【{cluster['keyword']}】 (覆盖 {cluster['source_count']} 个站点)\n")
+                f.write(f"🔥 热点聚合: 【{cluster['keyword']}】 (覆盖 {cluster['source_count']} 个站点, 共 {len(cluster['items'])} 条)\n")
                 f.write(f"   涉及站点: {', '.join(cluster['sources'])}\n")
                 
-                # 对该关键词下的新闻按排名排序（假设raw_line开头是排名）
+                # 排序
                 sorted_items = sorted(cluster["items"], key=lambda x: x["raw_line"].split('.')[0])
                 
                 for item in sorted_items:
-                    f.write(f"   - [{item['source']}] {item['title']}\n")
+                    # 【新增需求3】输出链接并标识
+                    url_str = f"  [LINK: {item['url']}]" if item['url'] else ""
+                    f.write(f"   - [{item['source']}] {item['title']}{url_str}\n")
                 f.write("\n" + "-"*50 + "\n\n")
         
         print(f"  - 🔥 已生成热点分析: {analysis_file}")
 
 def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
-    """读取本地txt文件，分类，兜底匹配，并进行热点分析"""
+    """
+    读取本地txt文件，分类（用户配置+通用大类兜底），并进行热点分析
+    """
     if not os.path.exists(raw_file_path):
         print("错误：找不到原始数据文件")
         return
 
     print(f"正在读取文件进行分类与分析: {raw_file_path}")
     
-    # 1. 读取原始数据
+    # 1. 读取原始数据 (带URL提取)
     all_titles = []
     current_source = "未知来源"
     with open(raw_file_path, "r", encoding="utf-8") as f:
@@ -233,20 +295,38 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
                 current_source = line.split(" | ")[1]
                 continue
             if re.match(r'^\d+\.', line):
+                url_match = re.search(r'\[URL:(.*?)\]', line)
+                url = url_match.group(1) if url_match else ""
                 content = re.sub(r'^\d+\.\s*', '', line)
                 content = re.sub(r'\s*\[URL:.*\]$', '', content)
                 content = re.sub(r'\s*\[MOBILE:.*\]$', '', content)
-                all_titles.append({"source": current_source, "title": content, "raw_line": line})
+                
+                all_titles.append({
+                    "source": current_source, 
+                    "title": content, 
+                    "url": url,
+                    "raw_line": line
+                })
 
-    # 2. 分类 (精确匹配 + 语义兜底)
-    classified_results = {topic: [] for topic in topics_config.keys()}
-    unclassified_items = [] # 暂存未匹配项
+    # 2. 合并分类配置：用户配置 + 通用大类兜底
+    # 使用 copy 避免修改原始配置
+    processing_topics = topics_config.copy()
+    # 将通用大类加入配置，如果用户没配置同名key，则使用默认的
+    for category, keywords in DEFAULT_BROAD_CATEGORIES.items():
+        if category not in processing_topics:
+            processing_topics[category] = keywords
+        else:
+            # 如果用户配置了同名key，则合并关键词，增强匹配能力
+            processing_topics[category] = list(set(processing_topics[category] + keywords))
 
-    # 第一轮：精确关键词匹配
+    classified_results = {topic: [] for topic in processing_topics.keys()}
+    unclassified_items = [] 
+
+    # === 第一轮：精确关键词匹配 ===
     for item in all_titles:
         title_text = item["title"].lower()
         matched = False
-        for topic, keywords in topics_config.items():
+        for topic, keywords in processing_topics.items():
             for keyword in keywords:
                 if keyword.lower() in title_text:
                     classified_results[topic].append(item)
@@ -257,7 +337,10 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
         if not matched:
             unclassified_items.append(item)
 
-    # 第二轮：语义相似度兜底 (针对未匹配项)
+    # === 第二轮：语义相似度兜底 (针对未匹配项) ===
+    # 这一步会将未分类的新闻，尝试归入“社会民生”、“科技财经”等大类
+    still_unclassified = []
+    
     if unclassified_items:
         print(f"  - 正在对 {len(unclassified_items)} 条未分类新闻进行语义兜底...")
         for item in unclassified_items:
@@ -265,13 +348,12 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
             best_topic = None
             max_score = 0
             
-            for topic, keywords in topics_config.items():
-                # 拿标题去和该主题下的每个关键词比对相似度
+            for topic, keywords in processing_topics.items():
                 for keyword in keywords:
-                    # 使用 difflib 计算相似度
+                    # 计算标题与关键词的相似度
                     score = calculate_similarity(title_text, keyword.lower())
-                    # 如果关键词很短而标题很长，相似度会偏低，这里做一个简单的加权
-                    # 如果关键词包含在标题里（虽然第一轮没匹配到，可能是大小写或特殊符问题），分数为1
+                    
+                    # 简单的包含关系加权
                     if keyword.lower() in title_text: 
                         score = 1.0
                     
@@ -279,9 +361,12 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
                         max_score = score
                         best_topic = topic
 
-            # 如果最高相似度超过阈值，则归入该类
-            if max_score >= SIMILARITY_THRESHOLD and best_topic:
+            # 降低一点阈值，让更多新闻能进入大类，依靠后续的热点分析去聚类
+            # 0.45 是一个经验值，既能过滤完全不相关的，又能捕获语义相关的
+            if max_score >= 0.45 and best_topic:
                 classified_results[best_topic].append(item)
+            else:
+                still_unclassified.append(item)
 
     # 3. 保存分类文件 & 4. 热点分析
     date_folder = format_date_folder()
@@ -299,8 +384,23 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
                 f.write(f"[{item['source']}] {item['raw_line']}\n")
         print(f"  - 已生成分类文件: {topic_file}")
 
-        # === 新增：执行热点分析 ===
-        analyze_topic_hotness(topic, items, topics_config[topic], topic_dir)
+        # === 关键点：执行热点分析 ===
+        # 这里会调用 analyze_topic_hotness。
+        # 即使是刚刚通过语义兜底进入大类的新闻，也会在这里被拿去和该大类下的其他新闻进行“语义聚类”。
+        # 相似的会被归入同一个热点事件，并带上链接。
+        analyze_topic_hotness(topic, items, processing_topics[topic], topic_dir)
+
+    # 保存依然无法分类的新闻
+    if still_unclassified:
+        unclassified_file = topic_dir / "未分类.txt"
+        with open(unclassified_file, "w", encoding="utf-8") as f:
+            f.write(f"=== 未分类新闻 ({len(still_unclassified)}条) ===\n")
+            f.write("说明：以下新闻未命中任何配置的关键词，且语义相似度过低。\n\n")
+            for item in still_unclassified:
+                f.write(f"[{item['source']}] {item['raw_line']}\n")
+        print(f"  - ⚠️ 已保存未分类新闻: {unclassified_file}")
+
+# ... (main 函数保持不变) ...
 
 def main():
     print(f"当前代码根目录: {BASE_DIR}")
