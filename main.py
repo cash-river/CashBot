@@ -7,7 +7,7 @@ import random
 import re
 import requests
 import yaml
-import difflib  # 新增：用于计算文本相似度
+import difflib
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Union
@@ -15,7 +15,7 @@ import pytz
 
 # === 0. 核心配置 ===
 BASE_DIR = Path(__file__).resolve().parent
-SIMILARITY_THRESHOLD = 0.6  # 语义兜底匹配的相似度阈值 (0-1)
+SIMILARITY_THRESHOLD = 0.6
 DEFAULT_BROAD_CATEGORIES = {
     "社会民生": [
         "曝光", "回应", "调查", "通报", "网友", "发生", "导致", "原因", "男子", "女子", 
@@ -37,6 +37,10 @@ DEFAULT_BROAD_CATEGORIES = {
         "国足", "篮球", "NBA", "网红", "直播"
     ]
 }
+
+# === 新增配置：指定需要生成独立MD汇总文档的分类 ===
+# 你可以在这里添加或删除分类名称
+TARGET_MD_TOPICS = ["社会民生", "科技财经", "国际局势"] 
 
 # === 1. 基础工具函数 (保持不变) ===
 
@@ -171,24 +175,26 @@ def calculate_similarity(text1: str, text2: str) -> float:
     """计算两个字符串的相似度 (0-1)"""
     return difflib.SequenceMatcher(None, text1, text2).ratio()
 
-# ... (前面的代码保持不变: 导入库, 配置, DataFetcher类, save_raw_data, calculate_similarity) ...
+def sanitize_filename(name: str) -> str:
+    """【新增】清洗文件名，去除非法字符"""
+    # 去除 Windows/Linux 文件名非法字符
+    cleaned = re.sub(r'[\\/*?:"<>|]', "", name)
+    # 去除换行符和多余空格
+    cleaned = cleaned.replace('\n', '').replace('\r', '').strip()
+    return cleaned
 
 def analyze_topic_hotness(topic: str, items: List[Dict], keywords: List[str], output_dir: Path):
     """
     功能：对主题下的内容进行热点分析
-    修改点：
-    1. 增加 URL 输出
-    2. 增加语义二次匹配，将未命中关键词但语义相似的新闻归入热点
+    修改点：增加生成独立MD文件的逻辑
     """
     # 1. 基于关键词的初步聚类
-    # 结构: { "关键词": { "sources": {"微博", "知乎"}, "items": [item1, item2] } }
     keyword_analysis = {}
-    assigned_item_ids = set() # 用于记录已经归入热点的新闻（防止重复处理）
+    assigned_item_ids = set()
 
     for item in items:
         title = item["title"].lower()
         source = item["source"]
-        # 使用 raw_line 作为唯一标识符来去重
         item_id = item["raw_line"]
         
         matched_keyword = False
@@ -199,15 +205,11 @@ def analyze_topic_hotness(topic: str, items: List[Dict], keywords: List[str], ou
                     keyword_analysis[kw] = {"sources": set(), "items": []}
                 
                 keyword_analysis[kw]["sources"].add(source)
-                # 避免重复添加
                 if item not in keyword_analysis[kw]["items"]:
                     keyword_analysis[kw]["items"].append(item)
                     assigned_item_ids.add(item_id)
                 matched_keyword = True
-        
-        # 注意：这里不break，因为一条新闻可能命中多个关键词，但在后续展示时我们通常只展示一次或按聚类展示
-
-    # 转换为列表以便后续处理
+    
     hot_clusters = []
     for kw, data in keyword_analysis.items():
         hot_clusters.append({
@@ -217,19 +219,16 @@ def analyze_topic_hotness(topic: str, items: List[Dict], keywords: List[str], ou
             "items": data["items"]
         })
 
-    # 2. 【新增需求2】语义二次匹配 (针对未命中关键词的同类新闻)
-    # 遍历该主题下所有新闻，如果它还没被归入任何关键词聚类，尝试和现有的热点聚类进行语义匹配
+    # 2. 语义二次匹配
     for item in items:
         if item["raw_line"] in assigned_item_ids:
-            continue # 已经有归属了，跳过
+            continue
 
         best_cluster = None
         max_score = 0
         
-        # 拿这条新闻的标题，和现有热点聚类中的第一条新闻标题比对
         for cluster in hot_clusters:
             if not cluster["items"]: continue
-            # 取聚类中的第一条作为“代表”
             representative_title = cluster["items"][0]["title"]
             score = calculate_similarity(item["title"], representative_title)
             
@@ -237,18 +236,16 @@ def analyze_topic_hotness(topic: str, items: List[Dict], keywords: List[str], ou
                 max_score = score
                 best_cluster = cluster
 
-        # 如果相似度达标，强行归入该热点
         if best_cluster:
             best_cluster["items"].append(item)
             best_cluster["sources"].add(item["source"])
-            # 更新该聚类的站点数量
             best_cluster["source_count"] = len(best_cluster["sources"])
             assigned_item_ids.add(item["raw_line"])
 
-    # 3. 排序：优先按站点数量降序，其次按新闻总数降序
+    # 3. 排序
     hot_clusters.sort(key=lambda x: (x["source_count"], len(x["items"])), reverse=True)
 
-    # 4. 保存分析结果
+    # 4. 保存分析结果 (TXT汇总)
     if hot_clusters:
         analysis_file = output_dir / f"{topic}_热点分析.txt"
         with open(analysis_file, "w", encoding="utf-8") as f:
@@ -256,23 +253,59 @@ def analyze_topic_hotness(topic: str, items: List[Dict], keywords: List[str], ou
             f.write(f"生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
 
             for cluster in hot_clusters:
-                # 过滤规则：只展示至少有2个站点，或者单站点但有多条新闻的
                 if cluster["source_count"] < 2 and len(cluster["items"]) < 2:
                     continue
 
                 f.write(f"🔥 热点聚合: 【{cluster['keyword']}】 (覆盖 {cluster['source_count']} 个站点, 共 {len(cluster['items'])} 条)\n")
                 f.write(f"   涉及站点: {', '.join(cluster['sources'])}\n")
                 
-                # 排序
                 sorted_items = sorted(cluster["items"], key=lambda x: x["raw_line"].split('.')[0])
                 
                 for item in sorted_items:
-                    # 【新增需求3】输出链接并标识
                     url_str = f"  [LINK: {item['url']}]" if item['url'] else ""
                     f.write(f"   - [{item['source']}] {item['title']}{url_str}\n")
                 f.write("\n" + "-"*50 + "\n\n")
         
         print(f"  - 🔥 已生成热点分析: {analysis_file}")
+
+        # === 【新增功能】生成独立的MD汇总文档 ===
+        # 检查当前 topic 是否在用户指定的 TARGET_MD_TOPICS 中
+        if topic in TARGET_MD_TOPICS:
+            print(f"  - 正在为 {topic} 生成独立热点MD文档...")
+            for cluster in hot_clusters:
+                # 过滤：只处理有一定热度的新闻（至少2个站点或2条内容）
+                if cluster["source_count"] < 2 and len(cluster["items"]) < 2:
+                    continue
+                
+                # 准备文件名参数
+                hot_val = cluster["source_count"] # 热度值（站点数）
+                kw = sanitize_filename(cluster["keyword"]) # 关键词
+                # 取第一条新闻标题作为主标题，并截取前20个字防止文件名过长
+                first_title = sanitize_filename(cluster["items"][0]["title"])[:20]
+                
+                # 格式：热度值+关键词+第一个内容标题.md
+                filename = f"{hot_val}热度_{kw}_{first_title}.md"
+                md_path = output_dir / filename
+                
+                # 写入MD内容
+                with open(md_path, "w", encoding="utf-8") as md:
+                    md.write(f"# {cluster['items'][0]['title']}\n\n")
+                    md.write(f"**关键词**: {cluster['keyword']}\n")
+                    md.write(f"**热度指数**: 🔥 {hot_val} 个站点关注\n")
+                    md.write(f"**涉及站点**: {', '.join(cluster['sources'])}\n")
+                    md.write(f"**更新时间**: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\n")
+                    md.write("## 详细报道汇总\n\n")
+                    
+                    sorted_items = sorted(cluster["items"], key=lambda x: x["raw_line"].split('.')[0])
+                    
+                    for idx, item in enumerate(sorted_items, 1):
+                        md.write(f"### {idx}. [{item['source']}] {item['title']}\n")
+                        if item['url']:
+                            md.write(f"> 🔗 [点击查看原文]({item['url']})\n\n")
+                        else:
+                            md.write("> (暂无链接)\n\n")
+                    
+                    md.write("---\n*由自动脚本生成*\n")
 
 def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
     """
@@ -308,15 +341,12 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
                     "raw_line": line
                 })
 
-    # 2. 合并分类配置：用户配置 + 通用大类兜底
-    # 使用 copy 避免修改原始配置
+    # 2. 合并分类配置
     processing_topics = topics_config.copy()
-    # 将通用大类加入配置，如果用户没配置同名key，则使用默认的
     for category, keywords in DEFAULT_BROAD_CATEGORIES.items():
         if category not in processing_topics:
             processing_topics[category] = keywords
         else:
-            # 如果用户配置了同名key，则合并关键词，增强匹配能力
             processing_topics[category] = list(set(processing_topics[category] + keywords))
 
     classified_results = {topic: [] for topic in processing_topics.keys()}
@@ -337,10 +367,8 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
         if not matched:
             unclassified_items.append(item)
 
-    # === 第二轮：语义相似度兜底 (针对未匹配项) ===
-    # 这一步会将未分类的新闻，尝试归入“社会民生”、“科技财经”等大类
+    # === 第二轮：语义相似度兜底 ===
     still_unclassified = []
-    
     if unclassified_items:
         print(f"  - 正在对 {len(unclassified_items)} 条未分类新闻进行语义兜底...")
         for item in unclassified_items:
@@ -350,19 +378,13 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
             
             for topic, keywords in processing_topics.items():
                 for keyword in keywords:
-                    # 计算标题与关键词的相似度
                     score = calculate_similarity(title_text, keyword.lower())
-                    
-                    # 简单的包含关系加权
                     if keyword.lower() in title_text: 
                         score = 1.0
-                    
                     if score > max_score:
                         max_score = score
                         best_topic = topic
 
-            # 降低一点阈值，让更多新闻能进入大类，依靠后续的热点分析去聚类
-            # 0.45 是一个经验值，既能过滤完全不相关的，又能捕获语义相关的
             if max_score >= 0.45 and best_topic:
                 classified_results[best_topic].append(item)
             else:
@@ -384,10 +406,7 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
                 f.write(f"[{item['source']}] {item['raw_line']}\n")
         print(f"  - 已生成分类文件: {topic_file}")
 
-        # === 关键点：执行热点分析 ===
-        # 这里会调用 analyze_topic_hotness。
-        # 即使是刚刚通过语义兜底进入大类的新闻，也会在这里被拿去和该大类下的其他新闻进行“语义聚类”。
-        # 相似的会被归入同一个热点事件，并带上链接。
+        # === 关键点：执行热点分析 (含MD生成) ===
         analyze_topic_hotness(topic, items, processing_topics[topic], topic_dir)
 
     # 保存依然无法分类的新闻
@@ -399,8 +418,6 @@ def classify_and_save_topics(raw_file_path: str, topics_config: Dict):
             for item in still_unclassified:
                 f.write(f"[{item['source']}] {item['raw_line']}\n")
         print(f"  - ⚠️ 已保存未分类新闻: {unclassified_file}")
-
-# ... (main 函数保持不变) ...
 
 def main():
     print(f"当前代码根目录: {BASE_DIR}")
